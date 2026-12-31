@@ -1074,7 +1074,7 @@ namespace dxvk
     releaseNGXFeature();
   }
 
-  void NGXNeuralRenderingContext::initialize(Rc<DxvkContext> renderContext, const uint32_t displaySize[2], bool queryVramAllocation) {
+  void NGXNeuralRenderingContext::initialize(Rc<DxvkContext> renderContext, const uint32_t displaySize[2], bool queryVramAllocation, int networkPreset) {
     if (m_neuralRenderingFeature) {
       renderContext->getDevice()->waitForIdle();
     }
@@ -1084,11 +1084,11 @@ namespace dxvk
     createParams.Width = displaySize[0];
     createParams.Height = displaySize[1];
 
-    // Preset B selects the lightweight network independently of the appearance model.
+    // The preset selects the network independently of the appearance model. Preset B (2) is the lightweight network.
     NVSDK_NGX_Parameter_SetI(
       m_parameters,
       NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset,
-      NVSDK_NGX_DLSSNR_Hint_Render_Preset_B);
+      networkPreset);
 
     const VkCommandBuffer vkCommandBuffer = renderContext->getCommandList()->getCmdBuffer(dxvk::DxvkCmdBuffer::ExecBuffer);
     const NVSDK_NGX_Result result = NGX_CALL(NGX_VULKAN_CREATE_DLSSNR_EXT1(

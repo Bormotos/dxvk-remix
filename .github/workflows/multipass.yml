@@ -1,0 +1,72 @@
+name: Build multipass
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ multipass ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-x86-games:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      BUILD_SENTRY_ENVIRONMENT: github-testing
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: Setup Meson
+      run: pip install meson==1.1.0
+
+    - name: Build and move x64 DXVK
+      shell: pwsh
+      run: |
+        Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
+        . .\build_common.ps1
+        PerformBuild -BuildFlavour release -BuildSubDir _CompRelease_x64_trex -Backend ninja -EnableTracy false -InstallTags output
+        mkdir _output\.trex
+        Move-Item -Path _output\*.dll -Destination _output\.trex\
+        Move-Item -Path _output\*.exe -Destination _output\.trex\
+        Move-Item -Path _output\usd -Destination _output\.trex\usd
+
+    - name: Build Bridge
+      shell: pwsh
+      run: |
+        Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
+        pushd bridge
+        . .\build_bridge_release.bat
+        popd
+        Copy-Item -Recurse -Path bridge\_output\* -Destination _output\ -Force
+
+    - name: Check the result
+      shell: pwsh
+      run: |
+        foreach ($f in 'd3d9.dll', '.trex\d3d9.dll', '.trex\NvRemixBridge.exe', '.trex\nvngx_dlssnr.dll') {
+          if (-not (Test-Path "_output\$f")) { throw "Missing $f" }
+        }
+
+    - name: Upload logs
+      if: ${{ always() }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-logs
+        path: |
+          _CompRelease_x64_trex\meson-logs\meson-log.txt
+          update-deps.log
+        if-no-files-found: ignore
+
+    - name: Upload x86 binaries
+      uses: actions/upload-artifact@v7
+      with:
+        name: remix-multipass-x86
+        include-hidden-files: true
+        path: |
+          _output\**
+          !_output\**\*.pdb

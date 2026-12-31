@@ -21,11 +21,19 @@
 */
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "rtx_dlss.h"
 
 namespace dxvk {
 
   class NGXNeuralRenderingContext;
+
+  // Upper bound on rtx.dlssNeuralRendering.passCount. Every pass costs a full evaluation and owns its own history.
+  constexpr int kDlssNeuralRenderingMaxPassCount = 10;
+  // Highest network preset hint accepted by the SDK (presets A to G).
+  constexpr int kDlssNeuralRenderingMaxNetworkPreset = 7;
 
   class DlssNeuralRendering : public DxvkDLSS {
   public:
@@ -75,6 +83,13 @@ namespace dxvk {
                     "Controls DLSS 3D-Guided Neural Rendering adjustments to characters when Auto Mask is enabled. Lower values preserve the original structure; higher values apply stronger structural adjustments.",
                     args.minValue = 0.0f, args.maxValue = 1.0f);
 
+    RTX_OPTION_ARGS("rtx.dlssNeuralRendering", int, passCount, 1,
+                    "Runs DLSS 3D-Guided Neural Rendering this many times in a row on each frame. Each pass works on the output of the previous one, so the effect stacks. Each extra pass costs a full evaluation, an image copy and its own history memory. Changing this recreates the feature.",
+                    args.minValue = 1, args.maxValue = kDlssNeuralRenderingMaxPassCount);
+    RTX_OPTION_ARGS("rtx.dlssNeuralRendering", int, networkPreset, 2,
+                    "Selects the DLSS 3D-Guided Neural Rendering network. 0: chosen by the SDK, 1 to 7: presets A to G. The default, 2 (preset B), is the lightweight network. Changing this recreates the feature.",
+                    args.minValue = 0, args.maxValue = kDlssNeuralRenderingMaxNetworkPreset);
+
     // Highlight recovery substitutes original pre-NR HDR for pixels that were very bright
     // and would land in the active tone mapper's shoulder.
     //   .x/.y = exposed HDR max-channel preserve range (default 1.0..8.0)
@@ -94,10 +109,15 @@ namespace dxvk {
 
   private:
     bool initializeDlssNeuralRendering(Rc<DxvkContext> pRenderContext);
+    bool areAllPassesInitialized() const;
     void disableAfterFailure(const char* pReason);
 
     uint32_t m_displaySize[2] = {};
 
-    std::unique_ptr<NGXNeuralRenderingContext> m_dlssNeuralRenderingContext;
+    // One context per pass, since each pass needs its own temporal history.
+    std::vector<std::unique_ptr<NGXNeuralRenderingContext>> m_dlssNeuralRenderingContexts;
+
+    int m_createdPassCount = 0;
+    int m_createdNetworkPreset = -1;
   };
 } // namespace dxvk

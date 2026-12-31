@@ -19,6 +19,7 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include <algorithm>
 #include <vector>
 
 #include "../../util/log/log.h"
@@ -40,7 +41,7 @@ namespace dxvk {
   }
 
   void DlssNeuralRendering::release() {
-    m_dlssNeuralRenderingContext = {};
+    m_dlssNeuralRenderingContexts.clear();
     mRecreate = true;
   }
 
@@ -68,11 +69,43 @@ namespace dxvk {
   }
 
   void DlssNeuralRendering::onDeactivation() {
-    if (m_dlssNeuralRenderingContext &&
-        m_dlssNeuralRenderingContext->isNeuralRenderingInitialized()) {
+    if (!m_dlssNeuralRenderingContexts.empty()) {
       m_device->waitForIdle();
     }
     release();
+  }
+
+  // Feeds the output of one pass into the next one. Both images are left ready for another evaluation.
+  static void copyOutputToInput(
+      const Rc<RtxContext>& ctx,
+      DxvkBarrierSet& barriers,
+      const Resources::Resource& output,
+      const Resources::Resource& input) {
+    const auto transition = [&barriers](const Resources::Resource& resource,
+                                        VkPipelineStageFlags srcStages, VkAccessFlags srcAccess,
+                                        VkPipelineStageFlags dstStages, VkAccessFlags dstAccess) {
+      const VkImageLayout layout = resource.image->info().layout;
+      barriers.accessImage(resource.image, resource.view->imageSubresources(),
+                           layout, srcStages, srcAccess,
+                           layout, dstStages, dstAccess);
+    };
+
+    transition(output, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    transition(input, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    barriers.recordCommands(ctx->getCommandList());
+
+    const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    ctx->copyImage(input.image, layers, { 0, 0, 0 },
+                   output.image, layers, { 0, 0, 0 },
+                   output.image->info().extent);
+
+    transition(input, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    transition(output, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    barriers.recordCommands(ctx->getCommandList());
   }
 
   bool DlssNeuralRendering::dispatch(
@@ -88,6 +121,11 @@ namespace dxvk {
       return false;
     }
 
+    const int passes = std::clamp(DlssNeuralRendering::passCount(), 1, kDlssNeuralRenderingMaxPassCount);
+    if (m_createdPassCount != passes || m_createdNetworkPreset != DlssNeuralRendering::networkPreset()) {
+      mRecreate = true;
+    }
+
     if (mRecreate) {
       const bool initialized = initializeDlssNeuralRendering(ctx);
       mRecreate = !initialized;
@@ -97,8 +135,7 @@ namespace dxvk {
       }
     }
 
-    if (!m_dlssNeuralRenderingContext ||
-        !m_dlssNeuralRenderingContext->isNeuralRenderingInitialized()) {
+    if (!areAllPassesInitialized()) {
       disableAfterFailure("DLSS-NR context is not initialized; disabling DLSS-NR.");
       return false;
     }
@@ -116,15 +153,20 @@ namespace dxvk {
       // Screen-space motion vectors are expressed in render-pixel units.
       float motionVectorScale[2] = { 1.f, 1.f };
 
+      // Passes after the first copy the previous output back into the input, so the input is written as well.
+      const Resources::Resource& colorInput = rtOutput.m_neuralRenderingInput.resource(
+        passes > 1 ? Resources::AccessType::ReadWrite : Resources::AccessType::Read);
+      const Resources::Resource& colorOutput = rtOutput.m_neuralRenderingOutput.resource(Resources::AccessType::Write);
+
       std::vector<Rc<DxvkImageView>> pInputs = {
-        rtOutput.m_neuralRenderingInput.view(Resources::AccessType::Read),
+        colorInput.view,
         pMotionVectorInput->view,
         pDepthInput->view,
         rtOutput.m_controlMask.view,
       };
 
       std::vector<Rc<DxvkImageView>> pOutputs = {
-        rtOutput.m_neuralRenderingOutput.view(Resources::AccessType::Write)
+        colorOutput.view
       };
 
       for (auto input : pInputs) {
@@ -167,8 +209,8 @@ namespace dxvk {
 
       // Note: Add texture inputs added here to the pInputs array above to properly access the images.
       NGXNeuralRenderingContext::NGXNeuralRenderingBuffers buffers;
-      buffers.pInColor = &rtOutput.m_neuralRenderingInput.resource(Resources::AccessType::Read);
-      buffers.pOutColor = &rtOutput.m_neuralRenderingOutput.resource(Resources::AccessType::Write);
+      buffers.pInColor = &colorInput;
+      buffers.pOutColor = &colorOutput;
       buffers.pMotionVectors = pMotionVectorInput;
       buffers.pDepth = pDepthInput;
       buffers.pControlMask = &rtOutput.m_controlMask;
@@ -188,7 +230,12 @@ namespace dxvk {
         ? DlssNeuralRendering::skinStructureStrength()
         : 0.0f;
 
-      const bool evaluateSucceeded = m_dlssNeuralRenderingContext->evaluateNeuralRendering(ctx, buffers, settings);
+      bool evaluateSucceeded = m_dlssNeuralRenderingContexts[0]->evaluateNeuralRendering(ctx, buffers, settings);
+
+      for (int pass = 1; pass < passes && evaluateSucceeded; ++pass) {
+        copyOutputToInput(ctx, barriers, colorOutput, colorInput);
+        evaluateSucceeded = m_dlssNeuralRenderingContexts[pass]->evaluateNeuralRendering(ctx, buffers, settings);
+      }
 
       for (auto output : pOutputs) {
         barriers.accessImage(
@@ -204,6 +251,22 @@ namespace dxvk {
         ctx->getCommandList()->trackResource<DxvkAccess::None>(output);
         ctx->getCommandList()->trackResource<DxvkAccess::Write>(output->image());
       }
+      if (passes > 1) {
+        // The input went through extra transfers and shader reads; return it to its steady state.
+        barriers.accessImage(
+          colorInput.image,
+          colorInput.view->imageSubresources(),
+          colorInput.image->info().layout,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_ACCESS_SHADER_READ_BIT,
+          colorInput.image->info().layout,
+          colorInput.image->info().stages,
+          colorInput.image->info().access);
+
+        ctx->getCommandList()->trackResource<DxvkAccess::None>(colorInput.view);
+        ctx->getCommandList()->trackResource<DxvkAccess::Write>(colorInput.image);
+      }
+
       barriers.recordCommands(ctx->getCommandList());
 
       if (!evaluateSucceeded) {
@@ -225,9 +288,10 @@ namespace dxvk {
       } });
 
     if (DlssNeuralRendering::showVramUsage()) {
-      if (m_dlssNeuralRenderingContext && m_dlssNeuralRenderingContext->hasVramAllocation()) {
+      // The SDK reports an aggregate, so the context created last covers all passes.
+      if (!m_dlssNeuralRenderingContexts.empty() && m_dlssNeuralRenderingContexts.back()->hasVramAllocation()) {
         constexpr double kBytesPerMiB = 1024.0 * 1024.0;
-        const double vramAllocationMiB = static_cast<double>(m_dlssNeuralRenderingContext->getVramAllocationBytes()) / kBytesPerMiB;
+        const double vramAllocationMiB = static_cast<double>(m_dlssNeuralRenderingContexts.back()->getVramAllocationBytes()) / kBytesPerMiB;
         ImGui::Text("DLSS-NR SDK VRAM Allocation: %.2f MiB", vramAllocationMiB);
       } else {
         ImGui::TextDisabled("DLSS-NR SDK VRAM Allocation: Not Available");
@@ -243,6 +307,8 @@ namespace dxvk {
     modelCombo.getKey(&DlssNeuralRendering::modelObject());
     RemixGui::DragFloat("Structure Intensity", &DlssNeuralRendering::structuralStrengthObject(), 0.01f, 0.0f, 1.0f, "%.3f", flags);
     RemixGui::DragFloat("Tone Intensity", &DlssNeuralRendering::toneStrengthObject(), 0.01f, 0.0f, 1.0f, "%.3f", flags);
+    RemixGui::DragInt("Pass Count", &DlssNeuralRendering::passCountObject(), 0.1f, 1, kDlssNeuralRenderingMaxPassCount, "%d", flags);
+    RemixGui::DragInt("Network Preset", &DlssNeuralRendering::networkPresetObject(), 0.1f, 0, kDlssNeuralRenderingMaxNetworkPreset, "%d", flags);
     RemixGui::Checkbox("Enable Auto Mask", &DlssNeuralRendering::useAutoMaskObject());
     const bool autoMaskEnabled = DlssNeuralRendering::useAutoMask();
     ImGui::BeginDisabled(!autoMaskEnabled);
@@ -270,16 +336,38 @@ namespace dxvk {
   }
 
   bool DlssNeuralRendering::initializeDlssNeuralRendering(Rc<DxvkContext> renderContext) {
-    if (!m_dlssNeuralRenderingContext) {
-      m_dlssNeuralRenderingContext = m_device->getCommon()->metaNGXContext().createDlssNeuralRenderingContext();
+    if (!m_dlssNeuralRenderingContexts.empty()) {
+      // Frames in flight may still use the old features.
+      m_device->waitForIdle();
+      m_dlssNeuralRenderingContexts.clear();
     }
 
-    if (!m_dlssNeuralRenderingContext) {
-      return false;
+    m_createdPassCount = std::clamp(DlssNeuralRendering::passCount(), 1, kDlssNeuralRenderingMaxPassCount);
+    m_createdNetworkPreset = DlssNeuralRendering::networkPreset();
+
+    const int networkPreset = std::clamp(m_createdNetworkPreset, 0, kDlssNeuralRenderingMaxNetworkPreset);
+
+    for (int pass = 0; pass < m_createdPassCount; ++pass) {
+      auto context = m_device->getCommon()->metaNGXContext().createDlssNeuralRenderingContext();
+      if (!context) {
+        return false;
+      }
+
+      context->initialize(renderContext, m_displaySize, DlssNeuralRendering::showVramUsage(), networkPreset);
+      if (!context->isNeuralRenderingInitialized()) {
+        return false;
+      }
+
+      m_dlssNeuralRenderingContexts.push_back(std::move(context));
     }
 
-    m_dlssNeuralRenderingContext->initialize(renderContext, m_displaySize, DlssNeuralRendering::showVramUsage());
-    return m_dlssNeuralRenderingContext->isNeuralRenderingInitialized();
+    Logger::info(str::format("DLSS-NR: created ", m_createdPassCount, " pass(es), network preset ", networkPreset));
+    return true;
+  }
+
+  bool DlssNeuralRendering::areAllPassesInitialized() const {
+    return !m_dlssNeuralRenderingContexts.empty() &&
+      static_cast<int>(m_dlssNeuralRenderingContexts.size()) == m_createdPassCount;
   }
 
   void DlssNeuralRendering::disableAfterFailure(const char* pReason) {
